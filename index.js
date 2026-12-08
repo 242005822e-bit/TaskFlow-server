@@ -3,6 +3,7 @@ import express from "express";
 import cors from "cors";
 import "dotenv/config";
 import authRoutes from "./routes/auth.js";
+import taskRoutes from "./routes/tasks.js";
 
 import { connectToMongoDB, getDB } from "./config/db.js";
 
@@ -13,6 +14,7 @@ app.use(express.json());
 app.use(cors());
 
 app.use("/api/auth", authRoutes);
+app.use("/api/tasks", taskRoutes);
 
 // Basic server endpoint
 app.get("/", (req, res) => {
