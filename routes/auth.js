@@ -1,4 +1,4 @@
-
+import adminMiddleware from "../middleware/adminMiddleware.js";
 import express from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -7,8 +7,6 @@ import authMiddleware from "../middleware/authMiddleware.js";
 import { ObjectId } from "mongodb";
 
 const router = express.Router();
-
-
 
 router.post("/register", async (req, res) => {
   try {
@@ -111,9 +109,7 @@ router.post("/register", async (req, res) => {
   }
 });
 
-// ==========================================
 // LOGIN
-// ==========================================
 
 router.post("/login", async (req, res) => {
   try {
@@ -187,9 +183,7 @@ router.post("/login", async (req, res) => {
   }
 });
 
-// ==========================================
 // GET CURRENT AUTHENTICATED USER
-// ==========================================
 
 router.get("/me", authMiddleware, async (req, res) => {
   try {
@@ -232,5 +226,51 @@ router.get("/me", authMiddleware, async (req, res) => {
     });
   }
 });
+
+// GET ALL TEAM MEMBERS (ADMIN ONLY)
+
+router.get(
+  "/users",
+  authMiddleware,
+  adminMiddleware,
+  async (req, res) => {
+    try {
+      const database = getDB();
+      const users = database.collection("users");
+
+      const teamMembers = await users
+        .find(
+          {},
+          {
+            projection: {
+              password: 0,
+            },
+          }
+        )
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      return res.status(200).json({
+        success: true,
+        count: teamMembers.length,
+        users: teamMembers.map((user) => ({
+          id: user._id,
+          name: user.name,
+          email: user.email,
+          role: user.role,
+          createdAt: user.createdAt,
+        })),
+      });
+    } catch (error) {
+      console.error("Team members lookup failed:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Could not retrieve team members.",
+      });
+    }
+  }
+);
+
 
 export default router;
