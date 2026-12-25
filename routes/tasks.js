@@ -1,93 +1,66 @@
+
 import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/db.js";
 import authMiddleware from "../middleware/authMiddleware.js";
+import adminMiddleware from "../middleware/adminMiddleware.js";
 
 const router = express.Router();
 
-// All task routes require authentication
 router.use(authMiddleware);
 
-// ==========================================
 // CREATE TASK
-// ==========================================
-
 router.post("/", async (req, res) => {
   try {
     const { title, description, priority, dueDate, assignedTo } = req.body;
-    const isAdmin = req.user.role === "admin";
 
     if (!title || typeof title !== "string" || !title.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Task title is required.",
-      });
+      return res.status(400).json({ success: false, message: "Task title is required." });
     }
 
-    if (assignedTo && !isAdmin) {
-      return res.status(403).json({
-        success: false,
-        message: "Only admins can assign tasks.",
-      });
-    }
-
-    const validPriorities = ["low", "medium", "high"];
     const selectedPriority = priority || "medium";
 
-    if (!validPriorities.includes(selectedPriority)) {
-      return res.status(400).json({
-        success: false,
-        message: "Priority must be low, medium, or high.",
-      });
+    if (!["low", "medium", "high"].includes(selectedPriority)) {
+      return res.status(400).json({ success: false, message: "Invalid priority." });
     }
 
     let parsedDueDate = null;
 
     if (dueDate) {
       parsedDueDate = new Date(dueDate);
-
       if (Number.isNaN(parsedDueDate.getTime())) {
-        return res.status(400).json({
-          success: false,
-          message: "Please provide a valid due date.",
-        });
+        return res.status(400).json({ success: false, message: "Invalid due date." });
       }
     }
 
     const database = getDB();
     const tasks = database.collection("tasks");
-    let assignedUser = null;
+
+    let selectedEmployee = null;
 
     if (assignedTo) {
       if (!ObjectId.isValid(assignedTo)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid employee ID.",
-        });
+        return res.status(400).json({ success: false, message: "Invalid employee ID." });
       }
 
-      assignedUser = await database.collection("users").findOne({
+      selectedEmployee = await database.collection("users").findOne({
         _id: new ObjectId(assignedTo),
         role: "employee",
       });
 
-      if (!assignedUser) {
-        return res.status(404).json({
-          success: false,
-          message: "Employee not found.",
-        });
+      if (!selectedEmployee) {
+        return res.status(400).json({ success: false, message: "Employee not found." });
       }
     }
 
     const newTask = {
       title: title.trim(),
-      description:
-        typeof description === "string" ? description.trim() : "",
+      description: typeof description === "string" ? description.trim() : "",
       priority: selectedPriority,
       status: "todo",
       dueDate: parsedDueDate,
       createdBy: req.user.userId,
-      assignedTo: assignedUser ? assignedUser._id.toString() : null,
+      assignedTo: selectedEmployee ? selectedEmployee._id.toString() : null,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -97,214 +70,140 @@ router.post("/", async (req, res) => {
     return res.status(201).json({
       success: true,
       message: "Task created successfully!",
-      task: {
-        ...newTask,
-        _id: result.insertedId,
-      },
+      task: { ...newTask, _id: result.insertedId },
     });
   } catch (error) {
     console.error("Task creation error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Something went wrong while creating the task.",
-    });
+    return res.status(500).json({ success: false, message: "Unable to create task." });
   }
 });
 
-// ==========================================
-// GET TASKS
-// ==========================================
-
-
+// GET TASKS WITH SEARCH, FILTERS AND PAGINATION
 router.get("/", async (req, res) => {
   try {
     const database = getDB();
     const tasks = database.collection("tasks");
 
-    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-    const limit = Math.min(
-      50,
-      Math.max(1, parseInt(req.query.limit, 10) || 10)
-    );
-
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 50);
     const skip = (page - 1) * limit;
 
-    const filter =
-      req.user.role === "admin"
-        ? {}
-        : {
-            assignedTo: req.user.userId,
-          };
+    const query = req.user.role === "admin"
+      ? {}
+      : { assignedTo: req.user.userId };
 
-    const [userTasks, totalTasks] = await Promise.all([
-      tasks
-        .find(filter)
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .toArray(),
+    if (req.query.search?.trim()) {
+      query.title = { $regex: req.query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
+    }
 
-      tasks.countDocuments(filter),
+    if (["todo", "in-progress", "completed"].includes(req.query.status)) {
+      query.status = req.query.status;
+    }
+
+    if (["low", "medium", "high"].includes(req.query.priority)) {
+      query.priority = req.query.priority;
+    }
+
+    const [taskList, totalTasks] = await Promise.all([
+      tasks.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      tasks.countDocuments(query),
     ]);
-
-    const totalPages = Math.ceil(totalTasks / limit);
 
     return res.status(200).json({
       success: true,
-      count: userTasks.length,
+      count: taskList.length,
       totalTasks,
       currentPage: page,
-      totalPages,
-      tasks: userTasks,
+      totalPages: Math.ceil(totalTasks / limit),
+      tasks: taskList,
     });
   } catch (error) {
     console.error("Fetching tasks error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Something went wrong while fetching tasks.",
-    });
+    return res.status(500).json({ success: false, message: "Unable to fetch tasks." });
   }
 });
 
-
-// ==========================================
 // UPDATE TASK
-// ==========================================
-
 router.put("/:id", async (req, res) => {
   try {
     const { id } = req.params;
-    const { title, description, priority, status, dueDate, assignedTo } =
-      req.body;
 
     if (!ObjectId.isValid(id)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid task ID.",
-      });
+      return res.status(400).json({ success: false, message: "Invalid task ID." });
     }
 
     const database = getDB();
     const tasks = database.collection("tasks");
+    const taskId = new ObjectId(id);
 
-    const existingTask = await tasks.findOne({
-      _id: new ObjectId(id),
-    });
+    const existingTask = await tasks.findOne({ _id: taskId });
 
     if (!existingTask) {
-      return res.status(404).json({
-        success: false,
-        message: "Task not found.",
-      });
+      return res.status(404).json({ success: false, message: "Task not found." });
     }
 
     const isAdmin = req.user.role === "admin";
     const isCreator = existingTask.createdBy === req.user.userId;
-    const isAssignedEmployee =
-      existingTask.assignedTo === req.user.userId;
+    const isAssignee = existingTask.assignedTo === req.user.userId;
 
-    if (!isAdmin && !isCreator && !isAssignedEmployee) {
-      return res.status(403).json({
-        success: false,
-        message: "You are not allowed to update this task.",
-      });
-    }
-
-    // Employees assigned a task can only change its status.
-    if (
-      !isAdmin &&
-      isAssignedEmployee &&
-      !isCreator &&
-      Object.keys(req.body).some((key) => key !== "status")
-    ) {
-      return res.status(403).json({
-        success: false,
-        message: "Assigned employees can only update task status.",
-      });
-    }
-
-    // Only admins can change task assignments.
-    if (assignedTo !== undefined && !isAdmin) {
-      return res.status(403).json({
-        success: false,
-        message: "Only admins can change task assignments.",
-      });
+    if (!isAdmin && !isCreator && !isAssignee) {
+      return res.status(403).json({ success: false, message: "Access denied." });
     }
 
     const updates = {};
+    const { title, description, priority, status, dueDate, assignedTo } = req.body;
+
+    if (!isAdmin && isAssignee && !isCreator) {
+      if (Object.keys(req.body).some((key) => key !== "status")) {
+        return res.status(403).json({ success: false, message: "You can only update task status." });
+      }
+    }
 
     if (title !== undefined) {
       if (typeof title !== "string" || !title.trim()) {
-        return res.status(400).json({
-          success: false,
-          message: "Task title cannot be empty.",
-        });
+        return res.status(400).json({ success: false, message: "Invalid title." });
       }
-
       updates.title = title.trim();
     }
 
-    if (description !== undefined) {
-      if (typeof description !== "string") {
-        return res.status(400).json({
-          success: false,
-          message: "Description must be text.",
-        });
-      }
-
-      updates.description = description.trim();
-    }
+    if (description !== undefined) updates.description = String(description).trim();
 
     if (priority !== undefined) {
       if (!["low", "medium", "high"].includes(priority)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid priority.",
-        });
+        return res.status(400).json({ success: false, message: "Invalid priority." });
       }
-
       updates.priority = priority;
     }
 
     if (status !== undefined) {
       if (!["todo", "in-progress", "completed"].includes(status)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid task status.",
-        });
+        return res.status(400).json({ success: false, message: "Invalid status." });
       }
-
       updates.status = status;
     }
 
     if (dueDate !== undefined) {
-      if (dueDate === null || dueDate === "") {
+      if (!dueDate) {
         updates.dueDate = null;
       } else {
-        const parsedDueDate = new Date(dueDate);
-
-        if (Number.isNaN(parsedDueDate.getTime())) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid due date.",
-          });
+        const parsedDate = new Date(dueDate);
+        if (Number.isNaN(parsedDate.getTime())) {
+          return res.status(400).json({ success: false, message: "Invalid due date." });
         }
-
-        updates.dueDate = parsedDueDate;
+        updates.dueDate = parsedDate;
       }
     }
 
     if (assignedTo !== undefined) {
-      if (assignedTo === null || assignedTo === "") {
+      if (!isAdmin) {
+        return res.status(403).json({ success: false, message: "Only admins can assign tasks." });
+      }
+
+      if (!assignedTo) {
         updates.assignedTo = null;
       } else {
         if (!ObjectId.isValid(assignedTo)) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid employee ID.",
-          });
+          return res.status(400).json({ success: false, message: "Invalid employee ID." });
         }
 
         const employee = await database.collection("users").findOne({
@@ -313,10 +212,7 @@ router.put("/:id", async (req, res) => {
         });
 
         if (!employee) {
-          return res.status(404).json({
-            success: false,
-            message: "Employee not found.",
-          });
+          return res.status(400).json({ success: false, message: "Employee not found." });
         }
 
         updates.assignedTo = employee._id.toString();
@@ -324,22 +220,14 @@ router.put("/:id", async (req, res) => {
     }
 
     if (Object.keys(updates).length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: "No valid fields provided to update.",
-      });
+      return res.status(400).json({ success: false, message: "No valid updates provided." });
     }
 
     updates.updatedAt = new Date();
 
-    await tasks.updateOne(
-      { _id: new ObjectId(id) },
-      { $set: updates }
-    );
+    await tasks.updateOne({ _id: taskId }, { $set: updates });
 
-    const updatedTask = await tasks.findOne({
-      _id: new ObjectId(id),
-    });
+    const updatedTask = await tasks.findOne({ _id: taskId });
 
     return res.status(200).json({
       success: true,
@@ -348,56 +236,37 @@ router.put("/:id", async (req, res) => {
     });
   } catch (error) {
     console.error("Task update error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Something went wrong while updating the task.",
-    });
+    return res.status(500).json({ success: false, message: "Unable to update task." });
   }
 });
 
-// ==========================================
 // DELETE TASK
-// ==========================================
-
 router.delete("/:id", async (req, res) => {
   try {
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid task ID.",
-      });
+      return res.status(400).json({ success: false, message: "Invalid task ID." });
     }
 
     const database = getDB();
     const tasks = database.collection("tasks");
+    const taskId = new ObjectId(id);
 
-    const existingTask = await tasks.findOne({
-      _id: new ObjectId(id),
-    });
+    const task = await tasks.findOne({ _id: taskId });
 
-    if (!existingTask) {
-      return res.status(404).json({
-        success: false,
-        message: "Task not found.",
-      });
+    if (!task) {
+      return res.status(404).json({ success: false, message: "Task not found." });
     }
 
     const isAdmin = req.user.role === "admin";
-    const isCreator = existingTask.createdBy === req.user.userId;
+    const isCreator = task.createdBy === req.user.userId;
 
     if (!isAdmin && !isCreator) {
-      return res.status(403).json({
-        success: false,
-        message: "You are not allowed to delete this task.",
-      });
+      return res.status(403).json({ success: false, message: "Access denied." });
     }
 
-    await tasks.deleteOne({
-      _id: new ObjectId(id),
-    });
+    await tasks.deleteOne({ _id: taskId });
 
     return res.status(200).json({
       success: true,
@@ -405,11 +274,7 @@ router.delete("/:id", async (req, res) => {
     });
   } catch (error) {
     console.error("Task deletion error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Something went wrong while deleting the task.",
-    });
+    return res.status(500).json({ success: false, message: "Unable to delete task." });
   }
 });
 
