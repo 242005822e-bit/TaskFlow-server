@@ -3,11 +3,24 @@ import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/db.js";
 import authMiddleware from "../middleware/authMiddleware.js";
-import adminMiddleware from "../middleware/adminMiddleware.js";
 
 const router = express.Router();
 
 router.use(authMiddleware);
+
+function getActorName(user) {
+  return user.name || user.email || "A user";
+}
+
+function sameValue(field, oldValue, newValue) {
+  if (field === "dueDate") {
+    const oldDate = oldValue ? new Date(oldValue).toISOString() : null;
+    const newDate = newValue ? new Date(newValue).toISOString() : null;
+    return oldDate === newDate;
+  }
+
+  return String(oldValue ?? "") === String(newValue ?? "");
+}
 
 // CREATE TASK
 router.post("/", async (req, res) => {
@@ -15,21 +28,31 @@ router.post("/", async (req, res) => {
     const { title, description, priority, dueDate, assignedTo } = req.body;
 
     if (!title || typeof title !== "string" || !title.trim()) {
-      return res.status(400).json({ success: false, message: "Task title is required." });
+      return res.status(400).json({
+        success: false,
+        message: "Task title is required.",
+      });
     }
 
     const selectedPriority = priority || "medium";
 
     if (!["low", "medium", "high"].includes(selectedPriority)) {
-      return res.status(400).json({ success: false, message: "Invalid priority." });
+      return res.status(400).json({
+        success: false,
+        message: "Invalid priority.",
+      });
     }
 
     let parsedDueDate = null;
 
     if (dueDate) {
       parsedDueDate = new Date(dueDate);
+
       if (Number.isNaN(parsedDueDate.getTime())) {
-        return res.status(400).json({ success: false, message: "Invalid due date." });
+        return res.status(400).json({
+          success: false,
+          message: "Invalid due date.",
+        });
       }
     }
 
@@ -40,7 +63,10 @@ router.post("/", async (req, res) => {
 
     if (assignedTo) {
       if (!ObjectId.isValid(assignedTo)) {
-        return res.status(400).json({ success: false, message: "Invalid employee ID." });
+        return res.status(400).json({
+          success: false,
+          message: "Invalid employee ID.",
+        });
       }
 
       selectedEmployee = await database.collection("users").findOne({
@@ -49,23 +75,39 @@ router.post("/", async (req, res) => {
       });
 
       if (!selectedEmployee) {
-        return res.status(400).json({ success: false, message: "Employee not found." });
+        return res.status(400).json({
+          success: false,
+          message: "Employee not found.",
+        });
       }
     }
 
     const newTask = {
       title: title.trim(),
-      description: typeof description === "string" ? description.trim() : "",
+      description:
+        typeof description === "string" ? description.trim() : "",
       priority: selectedPriority,
       status: "todo",
       dueDate: parsedDueDate,
       createdBy: req.user.userId,
-      assignedTo: selectedEmployee ? selectedEmployee._id.toString() : null,
+      assignedTo: selectedEmployee
+        ? selectedEmployee._id.toString()
+        : null,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
 
     const result = await tasks.insertOne(newTask);
+
+    const activities = database.collection("taskActivities");
+
+    await activities.insertOne({
+      taskId: result.insertedId,
+      action: "created",
+      description: `${getActorName(req.user)} created this task.`,
+      performedBy: req.user.userId,
+      performedAt: new Date(),
+    });
 
     return res.status(201).json({
       success: true,
@@ -74,7 +116,11 @@ router.post("/", async (req, res) => {
     });
   } catch (error) {
     console.error("Task creation error:", error);
-    return res.status(500).json({ success: false, message: "Unable to create task." });
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to create task.",
+    });
   }
 });
 
@@ -85,15 +131,24 @@ router.get("/", async (req, res) => {
     const tasks = database.collection("tasks");
 
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
-    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 50);
+    const limit = Math.min(
+      Math.max(parseInt(req.query.limit, 10) || 10, 1),
+      50
+    );
     const skip = (page - 1) * limit;
 
-    const query = req.user.role === "admin"
-      ? {}
-      : { assignedTo: req.user.userId };
+    const query =
+      req.user.role === "admin"
+        ? {}
+        : { assignedTo: req.user.userId };
 
     if (req.query.search?.trim()) {
-      query.title = { $regex: req.query.search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
+      query.title = {
+        $regex: req.query.search
+          .trim()
+          .replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+        $options: "i",
+      };
     }
 
     if (["todo", "in-progress", "completed"].includes(req.query.status)) {
@@ -105,7 +160,12 @@ router.get("/", async (req, res) => {
     }
 
     const [taskList, totalTasks] = await Promise.all([
-      tasks.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      tasks
+        .find(query)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
       tasks.countDocuments(query),
     ]);
 
@@ -119,7 +179,69 @@ router.get("/", async (req, res) => {
     });
   } catch (error) {
     console.error("Fetching tasks error:", error);
-    return res.status(500).json({ success: false, message: "Unable to fetch tasks." });
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch tasks.",
+    });
+  }
+});
+
+// GET TASK ACTIVITY HISTORY
+router.get("/:id/activities", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid task ID.",
+      });
+    }
+
+    const database = getDB();
+    const taskId = new ObjectId(id);
+
+    const task = await database.collection("tasks").findOne({
+      _id: taskId,
+    });
+
+    if (!task) {
+      return res.status(404).json({
+        success: false,
+        message: "Task not found.",
+      });
+    }
+
+    const isAdmin = req.user.role === "admin";
+    const isCreator = task.createdBy === req.user.userId;
+    const isAssignee = task.assignedTo === req.user.userId;
+
+    if (!isAdmin && !isCreator && !isAssignee) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied.",
+      });
+    }
+
+    const activities = await database
+      .collection("taskActivities")
+      .find({ taskId })
+      .sort({ performedAt: -1 })
+      .toArray();
+
+    return res.status(200).json({
+      success: true,
+      count: activities.length,
+      activities,
+    });
+  } catch (error) {
+    console.error("Fetching task activities error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch task activity history.",
+    });
   }
 });
 
@@ -129,7 +251,10 @@ router.put("/:id", async (req, res) => {
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
-      return res.status(400).json({ success: false, message: "Invalid task ID." });
+      return res.status(400).json({
+        success: false,
+        message: "Invalid task ID.",
+      });
     }
 
     const database = getDB();
@@ -139,7 +264,10 @@ router.put("/:id", async (req, res) => {
     const existingTask = await tasks.findOne({ _id: taskId });
 
     if (!existingTask) {
-      return res.status(404).json({ success: false, message: "Task not found." });
+      return res.status(404).json({
+        success: false,
+        message: "Task not found.",
+      });
     }
 
     const isAdmin = req.user.role === "admin";
@@ -147,38 +275,65 @@ router.put("/:id", async (req, res) => {
     const isAssignee = existingTask.assignedTo === req.user.userId;
 
     if (!isAdmin && !isCreator && !isAssignee) {
-      return res.status(403).json({ success: false, message: "Access denied." });
+      return res.status(403).json({
+        success: false,
+        message: "Access denied.",
+      });
     }
 
     const updates = {};
-    const { title, description, priority, status, dueDate, assignedTo } = req.body;
+    const {
+      title,
+      description,
+      priority,
+      status,
+      dueDate,
+      assignedTo,
+    } = req.body;
 
     if (!isAdmin && isAssignee && !isCreator) {
       if (Object.keys(req.body).some((key) => key !== "status")) {
-        return res.status(403).json({ success: false, message: "You can only update task status." });
+        return res.status(403).json({
+          success: false,
+          message: "You can only update task status.",
+        });
       }
     }
 
     if (title !== undefined) {
       if (typeof title !== "string" || !title.trim()) {
-        return res.status(400).json({ success: false, message: "Invalid title." });
+        return res.status(400).json({
+          success: false,
+          message: "Invalid title.",
+        });
       }
+
       updates.title = title.trim();
     }
 
-    if (description !== undefined) updates.description = String(description).trim();
+    if (description !== undefined) {
+      updates.description = String(description).trim();
+    }
 
     if (priority !== undefined) {
       if (!["low", "medium", "high"].includes(priority)) {
-        return res.status(400).json({ success: false, message: "Invalid priority." });
+        return res.status(400).json({
+          success: false,
+          message: "Invalid priority.",
+        });
       }
+
       updates.priority = priority;
     }
 
     if (status !== undefined) {
       if (!["todo", "in-progress", "completed"].includes(status)) {
-        return res.status(400).json({ success: false, message: "Invalid status." });
+        return res.status(400).json({
+          success: false,
+          message: "Invalid status.",
+        });
       }
+
       updates.status = status;
     }
 
@@ -187,23 +342,34 @@ router.put("/:id", async (req, res) => {
         updates.dueDate = null;
       } else {
         const parsedDate = new Date(dueDate);
+
         if (Number.isNaN(parsedDate.getTime())) {
-          return res.status(400).json({ success: false, message: "Invalid due date." });
+          return res.status(400).json({
+            success: false,
+            message: "Invalid due date.",
+          });
         }
+
         updates.dueDate = parsedDate;
       }
     }
 
     if (assignedTo !== undefined) {
       if (!isAdmin) {
-        return res.status(403).json({ success: false, message: "Only admins can assign tasks." });
+        return res.status(403).json({
+          success: false,
+          message: "Only admins can assign tasks.",
+        });
       }
 
       if (!assignedTo) {
         updates.assignedTo = null;
       } else {
         if (!ObjectId.isValid(assignedTo)) {
-          return res.status(400).json({ success: false, message: "Invalid employee ID." });
+          return res.status(400).json({
+            success: false,
+            message: "Invalid employee ID.",
+          });
         }
 
         const employee = await database.collection("users").findOne({
@@ -212,7 +378,10 @@ router.put("/:id", async (req, res) => {
         });
 
         if (!employee) {
-          return res.status(400).json({ success: false, message: "Employee not found." });
+          return res.status(400).json({
+            success: false,
+            message: "Employee not found.",
+          });
         }
 
         updates.assignedTo = employee._id.toString();
@@ -220,12 +389,131 @@ router.put("/:id", async (req, res) => {
     }
 
     if (Object.keys(updates).length === 0) {
-      return res.status(400).json({ success: false, message: "No valid updates provided." });
+      return res.status(400).json({
+        success: false,
+        message: "No valid updates provided.",
+      });
+    }
+
+    // Only record fields that actually changed.
+    const changedFields = {};
+
+    for (const [field, newValue] of Object.entries(updates)) {
+      if (field === "updatedAt") continue;
+
+      if (!sameValue(field, existingTask[field], newValue)) {
+        changedFields[field] = {
+          from: existingTask[field] ?? null,
+          to: newValue ?? null,
+        };
+      }
+    }
+
+    // Avoid updating the task if nothing actually changed.
+    if (Object.keys(changedFields).length === 0) {
+      return res.status(200).json({
+        success: true,
+        message: "No changes were made.",
+        task: existingTask,
+      });
     }
 
     updates.updatedAt = new Date();
 
-    await tasks.updateOne({ _id: taskId }, { $set: updates });
+    await tasks.updateOne(
+      { _id: taskId },
+      { $set: updates }
+    );
+
+    // Build activity descriptions.
+    const activities = database.collection("taskActivities");
+    const actorName = getActorName(req.user);
+    const newActivities = [];
+
+    for (const [field, change] of Object.entries(changedFields)) {
+      let action = "updated";
+      let description = `${actorName} updated the task.`;
+
+      if (field === "status") {
+        action = "status_changed";
+
+        const labels = {
+          todo: "To Do",
+          "in-progress": "In Progress",
+          completed: "Completed",
+        };
+
+        description = `${actorName} changed the status from ${labels[change.from]} to ${labels[change.to]}.`;
+      }
+
+      if (field === "assignedTo") {
+        action = "assignment_changed";
+
+        const users = database.collection("users");
+        let oldEmployeeName = "Unassigned";
+        let newEmployeeName = "Unassigned";
+
+        if (change.from) {
+          const oldEmployee = await users.findOne({
+            _id: new ObjectId(change.from),
+          });
+
+          if (oldEmployee) {
+            oldEmployeeName = oldEmployee.name || oldEmployee.email;
+          }
+        }
+
+        if (change.to) {
+          const newEmployee = await users.findOne({
+            _id: new ObjectId(change.to),
+          });
+
+          if (newEmployee) {
+            newEmployeeName = newEmployee.name || newEmployee.email;
+          }
+        }
+
+        description = `${actorName} changed the assignee from ${oldEmployeeName} to ${newEmployeeName}.`;
+      }
+
+      if (field === "title") {
+        description = `${actorName} changed the task title.`;
+      }
+
+      if (field === "description") {
+        description = `${actorName} updated the task description.`;
+      }
+
+      if (field === "priority") {
+        description = `${actorName} changed the priority from ${change.from} to ${change.to}.`;
+      }
+
+      if (field === "dueDate") {
+        action = "deadline_changed";
+
+        const oldDate = change.from
+          ? new Date(change.from).toLocaleDateString()
+          : "No deadline";
+
+        const newDate = change.to
+          ? new Date(change.to).toLocaleDateString()
+          : "No deadline";
+
+        description = `${actorName} changed the deadline from ${oldDate} to ${newDate}.`;
+      }
+
+      newActivities.push({
+        taskId,
+        action,
+        description,
+        performedBy: req.user.userId,
+        performedAt: new Date(),
+      });
+    }
+
+    if (newActivities.length > 0) {
+      await activities.insertMany(newActivities);
+    }
 
     const updatedTask = await tasks.findOne({ _id: taskId });
 
@@ -236,7 +524,11 @@ router.put("/:id", async (req, res) => {
     });
   } catch (error) {
     console.error("Task update error:", error);
-    return res.status(500).json({ success: false, message: "Unable to update task." });
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to update task.",
+    });
   }
 });
 
@@ -246,7 +538,10 @@ router.delete("/:id", async (req, res) => {
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
-      return res.status(400).json({ success: false, message: "Invalid task ID." });
+      return res.status(400).json({
+        success: false,
+        message: "Invalid task ID.",
+      });
     }
 
     const database = getDB();
@@ -256,14 +551,20 @@ router.delete("/:id", async (req, res) => {
     const task = await tasks.findOne({ _id: taskId });
 
     if (!task) {
-      return res.status(404).json({ success: false, message: "Task not found." });
+      return res.status(404).json({
+        success: false,
+        message: "Task not found.",
+      });
     }
 
     const isAdmin = req.user.role === "admin";
     const isCreator = task.createdBy === req.user.userId;
 
     if (!isAdmin && !isCreator) {
-      return res.status(403).json({ success: false, message: "Access denied." });
+      return res.status(403).json({
+        success: false,
+        message: "Access denied.",
+      });
     }
 
     await tasks.deleteOne({ _id: taskId });
@@ -274,7 +575,11 @@ router.delete("/:id", async (req, res) => {
     });
   } catch (error) {
     console.error("Task deletion error:", error);
-    return res.status(500).json({ success: false, message: "Unable to delete task." });
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to delete task.",
+    });
   }
 });
 
