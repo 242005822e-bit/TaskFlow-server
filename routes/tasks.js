@@ -1,4 +1,3 @@
-
 import express from "express";
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/db.js";
@@ -10,6 +9,23 @@ router.use(authMiddleware);
 
 function getActorName(user) {
   return user.name || user.email || "A user";
+}
+
+async function createNotification(
+  database,
+  { userId, taskId, title, message, type }
+) {
+  if (!userId) return;
+
+  await database.collection("notifications").insertOne({
+    userId,
+    taskId,
+    title,
+    message,
+    type,
+    isRead: false,
+    createdAt: new Date(),
+  });
 }
 
 function sameValue(field, oldValue, newValue) {
@@ -108,6 +124,19 @@ router.post("/", async (req, res) => {
       performedBy: req.user.userId,
       performedAt: new Date(),
     });
+    
+    if (
+  selectedEmployee &&
+  selectedEmployee._id.toString() !== req.user.userId
+) {
+  await createNotification(database, {
+    userId: selectedEmployee._id.toString(),
+    taskId: result.insertedId,
+    title: "New Task Assigned",
+    message: `You have been assigned "${newTask.title}".`,
+    type: "task_assigned",
+  });
+}
 
     return res.status(201).json({
       success: true,
@@ -514,6 +543,36 @@ router.put("/:id", async (req, res) => {
     if (newActivities.length > 0) {
       await activities.insertMany(newActivities);
     }
+    
+    // Notify the newly assigned employee.
+if (
+  changedFields.assignedTo?.to &&
+  changedFields.assignedTo.to !== req.user.userId
+) {
+  await createNotification(database, {
+    userId: changedFields.assignedTo.to,
+    taskId,
+    title: "Task Assigned to You",
+    message: `You have been assigned "${updatedTaskTitlePlaceholder}".`,
+    type: "task_assigned",
+  });
+}
+    
+    // Notify the creator when another user completes the task.
+if (
+  changedFields.status?.to === "completed" &&
+  existingTask.createdBy !== req.user.userId
+) {
+  await createNotification(database, {
+    userId: existingTask.createdBy,
+    taskId,
+    title: "Task Completed",
+    message: `"${updates.title || existingTask.title}" has been completed.`,
+    type: "task_completed",
+  });
+}
+    
+    
 
     const updatedTask = await tasks.findOne({ _id: taskId });
 

@@ -1,9 +1,9 @@
-
 import express from "express";
 import cors from "cors";
 import "dotenv/config";
 import authRoutes from "./routes/auth.js";
 import taskRoutes from "./routes/tasks.js";
+import notificationRoutes from "./routes/notifications.js";
 
 import { connectToMongoDB, getDB } from "./config/db.js";
 
@@ -43,6 +43,8 @@ app.get("/api/health", async (req, res) => {
     });
   }
 });
+
+app.use("/api/notifications", notificationRoutes);
 
 async function startServer() {
   await connectToMongoDB();
