@@ -9,6 +9,40 @@ const router = express.Router();
 
 router.use(authMiddleware);
 
+<<<<<<< Updated upstream
+=======
+function getActorName(user) {
+  return user.name || user.email || "A user";
+}
+
+async function createNotification(
+  database,
+  { userId, taskId, title, message, type }
+) {
+  if (!userId) return;
+
+  await database.collection("notifications").insertOne({
+    userId,
+    taskId,
+    title,
+    message,
+    type,
+    isRead: false,
+    createdAt: new Date(),
+  });
+}
+
+function sameValue(field, oldValue, newValue) {
+  if (field === "dueDate") {
+    const oldDate = oldValue ? new Date(oldValue).toISOString() : null;
+    const newDate = newValue ? new Date(newValue).toISOString() : null;
+    return oldDate === newDate;
+  }
+
+  return String(oldValue ?? "") === String(newValue ?? "");
+}
+
+>>>>>>> Stashed changes
 // CREATE TASK
 router.post("/", async (req, res) => {
   try {
@@ -67,6 +101,32 @@ router.post("/", async (req, res) => {
 
     const result = await tasks.insertOne(newTask);
 
+<<<<<<< Updated upstream
+=======
+    const activities = database.collection("taskActivities");
+
+    await activities.insertOne({
+      taskId: result.insertedId,
+      action: "created",
+      description: `${getActorName(req.user)} created this task.`,
+      performedBy: req.user.userId,
+      performedAt: new Date(),
+    });
+
+    if (
+  selectedEmployee &&
+  selectedEmployee._id.toString() !== req.user.userId
+) {
+  await createNotification(database, {
+    userId: selectedEmployee._id.toString(),
+    taskId: result.insertedId,
+    title: "New Task Assigned",
+    message: `You have been assigned "${newTask.title}".`,
+    type: "task_assigned",
+  });
+}
+
+>>>>>>> Stashed changes
     return res.status(201).json({
       success: true,
       message: "Task created successfully!",
@@ -226,6 +286,48 @@ router.put("/:id", async (req, res) => {
     updates.updatedAt = new Date();
 
     await tasks.updateOne({ _id: taskId }, { $set: updates });
+
+    // Notify the newly assigned employee.
+if (
+  changedFields.assignedTo?.to &&
+  changedFields.assignedTo.to !== req.user.userId
+) {
+  await createNotification(database, {
+    userId: changedFields.assignedTo.to,
+    taskId,
+    title: "Task Assigned to You",
+    message: `You have been assigned "${updatedTaskTitlePlaceholder}".`,
+    type: "task_assigned",
+  });
+}
+
+// Notify the creator when another user completes the task.
+if (
+  changedFields.status?.to === "completed" &&
+  existingTask.createdBy !== req.user.userId
+) {
+  await createNotification(database, {
+    userId: existingTask.createdBy,
+    taskId,
+    title: "Task Completed",
+    message: `"${updates.title || existingTask.title}" has been completed.`,
+    type: "task_completed",
+  });
+}
+
+// Notify the creator when another user completes the task.
+if (
+  changedFields.status?.to === "completed" &&
+  existingTask.createdBy !== req.user.userId
+) {
+  await createNotification(database, {
+    userId: existingTask.createdBy,
+    taskId,
+    title: "Task Completed",
+    message: `"${updates.title || existingTask.title}" has been completed.`,
+    type: "task_completed",
+  });
+}
 
     const updatedTask = await tasks.findOne({ _id: taskId });
 
