@@ -11,22 +11,28 @@ function getActorName(user) {
   return user.name || user.email || "A user";
 }
 
+
 async function createNotification(
   database,
   { userId, taskId, title, message, type }
 ) {
   if (!userId) return;
 
-  await database.collection("notifications").insertOne({
-    userId,
-    taskId,
-    title,
-    message,
-    type,
-    isRead: false,
-    createdAt: new Date(),
-  });
+  try {
+    await database.collection("notifications").insertOne({
+      userId,
+      taskId,
+      title,
+      message,
+      type,
+      isRead: false,
+      createdAt: new Date(),
+    });
+  } catch (error) {
+    console.error("Notification creation error:", error);
+  }
 }
+
 
 function sameValue(field, oldValue, newValue) {
   if (field === "dueDate") {
@@ -42,6 +48,13 @@ function sameValue(field, oldValue, newValue) {
 router.post("/", async (req, res) => {
   try {
     const { title, description, priority, dueDate, assignedTo } = req.body;
+
+    if (!["admin", "manager"].includes(req.user.role)) {
+  return res.status(403).json({
+    success: false,
+    message: "Only admins and managers can create tasks.",
+  });
+}
 
     if (!title || typeof title !== "string" || !title.trim()) {
       return res.status(400).json({
@@ -96,6 +109,16 @@ router.post("/", async (req, res) => {
           message: "Employee not found.",
         });
       }
+      if (
+  req.user.role === "manager" &&
+  (!selectedEmployee.managerId ||
+    selectedEmployee.managerId.toString() !== req.user.userId)
+) {
+  return res.status(403).json({
+    success: false,
+    message: "You can only assign tasks to your own team members.",
+  });
+}
     }
 
     const newTask = {
@@ -166,10 +189,35 @@ router.get("/", async (req, res) => {
     );
     const skip = (page - 1) * limit;
 
-    const query =
-      req.user.role === "admin"
-        ? {}
-        : { assignedTo: req.user.userId };
+    let query = {};
+
+if (req.user.role === "employee") {
+  query = { assignedTo: req.user.userId };
+}
+
+if (req.user.role === "manager") {
+  const teamMembers = await database
+    .collection("users")
+    .find(
+      {
+        role: "employee",
+        managerId: new ObjectId(req.user.userId),
+      },
+      { projection: { _id: 1 } }
+    )
+    .toArray();
+
+  const teamMemberIds = teamMembers.map((member) =>
+    member._id.toString()
+  );
+
+  query = {
+    $or: [
+      { assignedTo: { $in: teamMemberIds } },
+      { createdBy: req.user.userId },
+    ],
+  };
+}
 
     if (req.query.search?.trim()) {
       query.title = {
@@ -189,14 +237,56 @@ router.get("/", async (req, res) => {
     }
 
     const [taskList, totalTasks] = await Promise.all([
-      tasks
-        .find(query)
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .toArray(),
-      tasks.countDocuments(query),
-    ]);
+  tasks
+    .find(query)
+    .sort({ createdAt: -1 })
+    .skip(skip)
+    .limit(limit)
+    .toArray(),
+  tasks.countDocuments(query),
+]);
+
+// Attach creator information to each task.
+const creatorIds = [
+  ...new Set(taskList.map((task) => task.createdBy).filter(Boolean)),
+];
+
+const creators = await database
+  .collection("users")
+  .find(
+    {
+      _id: {
+        $in: creatorIds
+          .filter((id) => ObjectId.isValid(id))
+          .map((id) => new ObjectId(id)),
+      },
+    },
+    {
+      projection: {
+        name: 1,
+        email: 1,
+      },
+    }
+  )
+  .toArray();
+
+const creatorMap = new Map(
+  creators.map((creator) => [
+    creator._id.toString(),
+    {
+      name: creator.name || creator.email || "Unknown user",
+      email: creator.email || "",
+    },
+  ])
+);
+
+const tasksWithCreator = taskList.map((task) => ({
+  ...task,
+  creator: creatorMap.get(task.createdBy) || {
+    name: "Unknown user",
+    email: "",
+  },
+}));
 
     return res.status(200).json({
       success: true,
@@ -204,7 +294,7 @@ router.get("/", async (req, res) => {
       totalTasks,
       currentPage: page,
       totalPages: Math.ceil(totalTasks / limit),
-      tasks: taskList,
+      tasks: tasksWithCreator,
     });
   } catch (error) {
     console.error("Fetching tasks error:", error);
@@ -243,10 +333,23 @@ router.get("/:id/activities", async (req, res) => {
     }
 
     const isAdmin = req.user.role === "admin";
-    const isCreator = task.createdBy === req.user.userId;
-    const isAssignee = task.assignedTo === req.user.userId;
+const isManager = req.user.role === "manager";
+const isCreator = task.createdBy === req.user.userId;
+const isAssignee = task.assignedTo === req.user.userId;
 
-    if (!isAdmin && !isCreator && !isAssignee) {
+let isTeamTask = false;
+
+if (isManager && task.assignedTo && ObjectId.isValid(task.assignedTo)) {
+  const teamMember = await database.collection("users").findOne({
+    _id: new ObjectId(task.assignedTo),
+    role: "employee",
+    managerId: new ObjectId(req.user.userId),
+  });
+
+  isTeamTask = Boolean(teamMember);
+}
+
+if (!isAdmin && !isCreator && !isAssignee && !isTeamTask) {
       return res.status(403).json({
         success: false,
         message: "Access denied.",
@@ -299,16 +402,32 @@ router.put("/:id", async (req, res) => {
       });
     }
 
-    const isAdmin = req.user.role === "admin";
-    const isCreator = existingTask.createdBy === req.user.userId;
-    const isAssignee = existingTask.assignedTo === req.user.userId;
+    
+const isAdmin = req.user.role === "admin";
+const isManager = req.user.role === "manager";
+const isCreator = existingTask.createdBy === req.user.userId;
+const isAssignee = existingTask.assignedTo === req.user.userId;
 
-    if (!isAdmin && !isCreator && !isAssignee) {
-      return res.status(403).json({
-        success: false,
-        message: "Access denied.",
-      });
-    }
+let isTeamTask = false;
+
+if (isManager && existingTask.assignedTo &&
+    ObjectId.isValid(existingTask.assignedTo)) {
+  const teamMember = await database.collection("users").findOne({
+    _id: new ObjectId(existingTask.assignedTo),
+    role: "employee",
+    managerId: new ObjectId(req.user.userId),
+  });
+
+  isTeamTask = Boolean(teamMember);
+}
+
+if (!isAdmin && !isCreator && !isAssignee && !isTeamTask) {
+  return res.status(403).json({
+    success: false,
+    message: "Access denied.",
+  });
+}
+
 
     const updates = {};
     const {
@@ -320,14 +439,14 @@ router.put("/:id", async (req, res) => {
       assignedTo,
     } = req.body;
 
-    if (!isAdmin && isAssignee && !isCreator) {
-      if (Object.keys(req.body).some((key) => key !== "status")) {
-        return res.status(403).json({
-          success: false,
-          message: "You can only update task status.",
-        });
-      }
-    }
+    if (req.user.role === "employee") {
+  if (Object.keys(req.body).some((key) => key !== "status")) {
+    return res.status(403).json({
+      success: false,
+      message: "You can only update task status.",
+    });
+  }
+}
 
     if (title !== undefined) {
       if (typeof title !== "string" || !title.trim()) {
@@ -383,39 +502,52 @@ router.put("/:id", async (req, res) => {
       }
     }
 
-    if (assignedTo !== undefined) {
-      if (!isAdmin) {
-        return res.status(403).json({
-          success: false,
-          message: "Only admins can assign tasks.",
-        });
-      }
+    
+if (assignedTo !== undefined) {
+  if (!isAdmin && !isManager) {
+    return res.status(403).json({
+      success: false,
+      message: "Only admins and managers can assign tasks.",
+    });
+  }
 
-      if (!assignedTo) {
-        updates.assignedTo = null;
-      } else {
-        if (!ObjectId.isValid(assignedTo)) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid employee ID.",
-          });
-        }
-
-        const employee = await database.collection("users").findOne({
-          _id: new ObjectId(assignedTo),
-          role: "employee",
-        });
-
-        if (!employee) {
-          return res.status(400).json({
-            success: false,
-            message: "Employee not found.",
-          });
-        }
-
-        updates.assignedTo = employee._id.toString();
-      }
+  if (!assignedTo) {
+    updates.assignedTo = null;
+  } else {
+    if (!ObjectId.isValid(assignedTo)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid employee ID.",
+      });
     }
+
+    const employee = await database.collection("users").findOne({
+      _id: new ObjectId(assignedTo),
+      role: "employee",
+    });
+
+    if (!employee) {
+      return res.status(400).json({
+        success: false,
+        message: "Employee not found.",
+      });
+    }
+
+    if (
+      isManager &&
+      (!employee.managerId ||
+        employee.managerId.toString() !== req.user.userId)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only assign tasks to your own team members.",
+      });
+    }
+
+    updates.assignedTo = employee._id.toString();
+  }
+}
+
 
     if (Object.keys(updates).length === 0) {
       return res.status(400).json({
@@ -553,24 +685,26 @@ if (
     userId: changedFields.assignedTo.to,
     taskId,
     title: "Task Assigned to You",
-    message: `You have been assigned "${updatedTaskTitlePlaceholder}".`,
+    message: `You have been assigned "${updates.title || existingTask.title}".`,
     type: "task_assigned",
   });
 }
     
+    
     // Notify the creator when another user completes the task.
-if (
-  changedFields.status?.to === "completed" &&
-  existingTask.createdBy !== req.user.userId
-) {
-  await createNotification(database, {
-    userId: existingTask.createdBy,
-    taskId,
-    title: "Task Completed",
-    message: `"${updates.title || existingTask.title}" has been completed.`,
-    type: "task_completed",
-  });
-}
+    if (
+      changedFields.status?.to === "completed" &&
+      existingTask.createdBy !== req.user.userId
+    ) {
+      await createNotification(database, {
+        userId: existingTask.createdBy,
+        taskId,
+        title: "Task Completed",
+        message: `"${updates.title || existingTask.title}" has been completed.`,
+        type: "task_completed",
+      });
+    }
+
     
     
 
@@ -616,15 +750,30 @@ router.delete("/:id", async (req, res) => {
       });
     }
 
-    const isAdmin = req.user.role === "admin";
-    const isCreator = task.createdBy === req.user.userId;
+    
+const isAdmin = req.user.role === "admin";
+const isManager = req.user.role === "manager";
+const isCreator = task.createdBy === req.user.userId;
 
-    if (!isAdmin && !isCreator) {
-      return res.status(403).json({
-        success: false,
-        message: "Access denied.",
-      });
-    }
+let isTeamTask = false;
+
+if (isManager && task.assignedTo && ObjectId.isValid(task.assignedTo)) {
+  const teamMember = await database.collection("users").findOne({
+    _id: new ObjectId(task.assignedTo),
+    role: "employee",
+    managerId: new ObjectId(req.user.userId),
+  });
+
+  isTeamTask = Boolean(teamMember);
+}
+
+if (!isAdmin && !isCreator && !isTeamTask) {
+  return res.status(403).json({
+    success: false,
+    message: "Access denied.",
+  });
+}
+
 
     await tasks.deleteOne({ _id: taskId });
 
