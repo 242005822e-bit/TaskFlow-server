@@ -1,3 +1,4 @@
+
 import adminMiddleware from "../middleware/adminMiddleware.js";
 import express from "express";
 import bcrypt from "bcryptjs";
@@ -5,9 +6,12 @@ import jwt from "jsonwebtoken";
 import { getDB } from "../config/db.js";
 import authMiddleware from "../middleware/authMiddleware.js";
 import { ObjectId } from "mongodb";
+import managerMiddleware from "../middleware/managerMiddleware.js";
+import cloudinary from "../config/cloudinary.js";
 
 const router = express.Router();
 
+// REGISTER
 router.post("/register", async (req, res) => {
   try {
     const { name, email, password } = req.body;
@@ -70,12 +74,12 @@ router.post("/register", async (req, res) => {
       email: normalizedEmail,
       password: hashedPassword,
       role: "employee",
+      avatarUrl: null,
       createdAt: new Date(),
     };
 
     const result = await users.insertOne(newUser);
 
-    // Generate JWT token
     const token = jwt.sign(
       {
         userId: result.insertedId.toString(),
@@ -97,6 +101,7 @@ router.post("/register", async (req, res) => {
         name: newUser.name,
         email: newUser.email,
         role: newUser.role,
+        avatarUrl: newUser.avatarUrl,
       },
     });
   } catch (error) {
@@ -110,7 +115,6 @@ router.post("/register", async (req, res) => {
 });
 
 // LOGIN
-
 router.post("/login", async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -171,6 +175,7 @@ router.post("/login", async (req, res) => {
         name: user.name,
         email: user.email,
         role: user.role,
+        avatarUrl: user.avatarUrl || null,
       },
     });
   } catch (error) {
@@ -184,7 +189,6 @@ router.post("/login", async (req, res) => {
 });
 
 // GET CURRENT AUTHENTICATED USER
-
 router.get("/me", authMiddleware, async (req, res) => {
   try {
     const database = getDB();
@@ -215,6 +219,7 @@ router.get("/me", authMiddleware, async (req, res) => {
         name: user.name,
         email: user.email,
         role: user.role,
+        avatarUrl: user.avatarUrl || null,
       },
     });
   } catch (error) {
@@ -227,8 +232,155 @@ router.get("/me", authMiddleware, async (req, res) => {
   }
 });
 
-// GET ALL TEAM MEMBERS (ADMIN ONLY)
+// UPDATE OWN PROFILE
+router.patch("/profile", authMiddleware, async (req, res) => {
+  try {
+    const { name, avatarUrl } = req.body;
 
+    const updates = {};
+
+    if (name !== undefined) {
+      if (typeof name !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Name must be text.",
+        });
+      }
+
+      const normalizedName = name.trim();
+
+      if (normalizedName.length < 2 || normalizedName.length > 50) {
+        return res.status(400).json({
+          success: false,
+          message: "Name must be between 2 and 50 characters.",
+        });
+      }
+
+      updates.name = normalizedName;
+    }
+
+    if (avatarUrl !== undefined) {
+      if (avatarUrl !== null) {
+        if (typeof avatarUrl !== "string" || avatarUrl.length > 2048) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid avatar URL.",
+          });
+        }
+
+        try {
+          const parsedUrl = new URL(avatarUrl);
+
+          if (
+            parsedUrl.protocol !== "https:" ||
+            parsedUrl.hostname !== "res.cloudinary.com"
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "Avatar must be a valid Cloudinary HTTPS URL.",
+            });
+          }
+        } catch {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid avatar URL.",
+          });
+        }
+      }
+
+      updates.avatarUrl = avatarUrl;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Provide a name or avatar URL to update.",
+      });
+    }
+
+    updates.updatedAt = new Date();
+
+    const database = getDB();
+    const users = database.collection("users");
+
+    const userId = new ObjectId(req.user.userId);
+
+    const result = await users.updateOne(
+      { _id: userId },
+      { $set: updates }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "User account not found.",
+      });
+    }
+
+    const updatedUser = await users.findOne(
+      { _id: userId },
+      {
+        projection: {
+          password: 0,
+        },
+      }
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Profile updated successfully.",
+      user: {
+        id: updatedUser._id,
+        name: updatedUser.name,
+        email: updatedUser.email,
+        role: updatedUser.role,
+        avatarUrl: updatedUser.avatarUrl || null,
+      },
+    });
+  } catch (error) {
+    console.error("Profile update failed:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Could not update profile.",
+    });
+  }
+});
+
+// GENERATE SECURE CLOUDINARY AVATAR UPLOAD SIGNATURE
+router.get("/avatar-signature", authMiddleware, async (req, res) => {
+  try {
+    const timestamp = Math.round(Date.now() / 1000);
+
+    const folder = "taskflow/avatars";
+
+    const signature = cloudinary.utils.api_sign_request(
+      {
+        timestamp,
+        folder,
+      },
+      process.env.CLOUDINARY_API_SECRET
+    );
+
+    return res.status(200).json({
+      success: true,
+      signature,
+      timestamp,
+      apiKey: process.env.CLOUDINARY_API_KEY,
+      cloudName: process.env.CLOUDINARY_CLOUD_NAME,
+      folder,
+    });
+  } catch (error) {
+    console.error("Avatar signature generation failed:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Could not prepare avatar upload.",
+    });
+  }
+});
+
+// GET ALL TEAM MEMBERS (ADMIN ONLY)
 router.get(
   "/users",
   authMiddleware,
@@ -258,6 +410,7 @@ router.get(
           name: user.name,
           email: user.email,
           role: user.role,
+          managerId: user.managerId || null,
           createdAt: user.createdAt,
         })),
       });
@@ -272,5 +425,213 @@ router.get(
   }
 );
 
+// UPDATE USER ROLE (ADMIN ONLY)
+router.patch(
+  "/users/:id/role",
+  authMiddleware,
+  adminMiddleware,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { role } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid user ID.",
+        });
+      }
+
+      if (!["employee", "manager"].includes(role)) {
+        return res.status(400).json({
+          success: false,
+          message: "Role must be employee or manager.",
+        });
+      }
+
+      const database = getDB();
+      const users = database.collection("users");
+
+      const userToUpdate = await users.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!userToUpdate) {
+        return res.status(404).json({
+          success: false,
+          message: "User not found.",
+        });
+      }
+
+      if (userToUpdate.role === "manager" && role === "employee") {
+        await users.updateMany(
+          { managerId: new ObjectId(id) },
+          {
+            $set: {
+              managerId: null,
+              updatedAt: new Date(),
+            },
+          }
+        );
+      }
+
+      await users.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            role,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: `User role updated to ${role}.`,
+      });
+    } catch (error) {
+      console.error("Role update failed:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Could not update user role.",
+      });
+    }
+  }
+);
+
+// ASSIGN EMPLOYEE TO MANAGER (ADMIN ONLY)
+router.patch(
+  "/users/:id/manager",
+  authMiddleware,
+  adminMiddleware,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { managerId } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid employee ID.",
+        });
+      }
+
+      if (managerId !== null && !ObjectId.isValid(managerId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid manager ID.",
+        });
+      }
+
+      const database = getDB();
+      const users = database.collection("users");
+
+      const employee = await users.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!employee) {
+        return res.status(404).json({
+          success: false,
+          message: "Employee not found.",
+        });
+      }
+
+      if (employee.role !== "employee") {
+        return res.status(400).json({
+          success: false,
+          message: "Only employees can be assigned to a manager.",
+        });
+      }
+
+      if (managerId !== null) {
+        const manager = await users.findOne({
+          _id: new ObjectId(managerId),
+          role: "manager",
+        });
+
+        if (!manager) {
+          return res.status(404).json({
+            success: false,
+            message: "Manager not found.",
+          });
+        }
+      }
+
+      await users.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            managerId: managerId ? new ObjectId(managerId) : null,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: managerId
+          ? "Employee assigned to manager successfully."
+          : "Employee removed from manager successfully.",
+      });
+    } catch (error) {
+      console.error("Manager assignment failed:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Could not assign employee to manager.",
+      });
+    }
+  }
+);
+
+// GET MANAGER'S TEAM MEMBERS
+router.get(
+  "/team",
+  authMiddleware,
+  managerMiddleware,
+  async (req, res) => {
+    try {
+      const database = getDB();
+      const users = database.collection("users");
+
+      const teamMembers = await users
+        .find(
+          {
+            role: "employee",
+            managerId: new ObjectId(req.user.userId),
+          },
+          {
+            projection: {
+              password: 0,
+            },
+          }
+        )
+        .sort({ name: 1 })
+        .toArray();
+
+      return res.status(200).json({
+        success: true,
+        count: teamMembers.length,
+        users: teamMembers.map((user) => ({
+          id: user._id,
+          name: user.name,
+          email: user.email,
+          role: user.role,
+          managerId: user.managerId,
+          createdAt: user.createdAt,
+        })),
+      });
+    } catch (error) {
+      console.error("Manager team lookup failed:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Could not retrieve team members.",
+      });
+    }
+  }
+);
 
 export default router;
