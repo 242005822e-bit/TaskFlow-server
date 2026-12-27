@@ -500,7 +500,9 @@ router.patch(
   }
 );
 
-// ASSIGN EMPLOYEE TO MANAGER (ADMIN ONLY)
+
+
+// ASSIGN EMPLOYEE TO MANAGER (ADMIN ONLY...)
 router.patch(
   "/users/:id/manager",
   authMiddleware,
@@ -508,7 +510,7 @@ router.patch(
   async (req, res) => {
     try {
       const { id } = req.params;
-      const { managerId } = req.body;
+      const managerId = req.body.managerId ?? null;
 
       if (!ObjectId.isValid(id)) {
         return res.status(400).json({
@@ -526,6 +528,7 @@ router.patch(
 
       const database = getDB();
       const users = database.collection("users");
+      const notifications = database.collection("notifications");
 
       const employee = await users.findOne({
         _id: new ObjectId(id),
@@ -545,13 +548,23 @@ router.patch(
         });
       }
 
-      if (managerId !== null) {
-        const manager = await users.findOne({
-          _id: new ObjectId(managerId),
+      const previousManagerId = employee.managerId
+        ? employee.managerId.toString()
+        : null;
+
+      const newManagerId = managerId
+        ? new ObjectId(managerId).toString()
+        : null;
+
+      let newManager = null;
+
+      if (newManagerId) {
+        newManager = await users.findOne({
+          _id: new ObjectId(newManagerId),
           role: "manager",
         });
 
-        if (!manager) {
+        if (!newManager) {
           return res.status(404).json({
             success: false,
             message: "Manager not found.",
@@ -559,19 +572,86 @@ router.patch(
         }
       }
 
+      // No change: avoid duplicate notifications.
+      if (previousManagerId === newManagerId) {
+        return res.status(200).json({
+          success: true,
+          message: "Employee assignment is already up to date.",
+        });
+      }
+
       await users.updateOne(
         { _id: new ObjectId(id) },
         {
           $set: {
-            managerId: managerId ? new ObjectId(managerId) : null,
+            managerId: newManagerId
+              ? new ObjectId(newManagerId)
+              : null,
             updatedAt: new Date(),
           },
         }
       );
 
+      const now = new Date();
+      const newNotifications = [];
+
+      // Notify the previous manager when the employee leaves their team.
+      if (previousManagerId) {
+        newNotifications.push({
+          userId: previousManagerId,
+          title: "Team Member Removed",
+          message: `${employee.name} has been removed from your team.`,
+          type: "team_assignment_removed",
+          employeeId: employee._id.toString(),
+          isRead: false,
+          createdAt: now,
+        });
+      }
+
+      // Notify the new manager when an employee joins their team.
+      if (newManagerId && newManager) {
+        newNotifications.push({
+          userId: newManagerId,
+          title: "New Team Assignment",
+          message: `${employee.name} has been assigned to you as a team member.`,
+          type: "team_assignment",
+          employeeId: employee._id.toString(),
+          isRead: false,
+          createdAt: now,
+        });
+      }
+
+      // Notify the employee about the assignment change.
+      if (newManagerId && newManager) {
+        newNotifications.push({
+          userId: employee._id.toString(),
+          title: "Manager Assigned",
+          message: `You have been assigned to ${newManager.name} as your manager.`,
+          type: "manager_assigned",
+          managerId: newManagerId,
+          isRead: false,
+          createdAt: now,
+        });
+      } else if (previousManagerId) {
+        newNotifications.push({
+          userId: employee._id.toString(),
+          title: "Manager Assignment Removed",
+          message: "You have been removed from your previous manager's team.",
+          type: "manager_removed",
+          isRead: false,
+          managerId: previousManagerId,
+          isRead: false,
+          createdAt: now,
+        });
+      }
+
+      if (newNotifications.length > 0) {
+        await notifications.insertMany(newNotifications);
+      }
+
       return res.status(200).json({
         success: true,
-        message: managerId
+        message: newManagerId
           ? "Employee assigned to manager successfully."
           : "Employee removed from manager successfully.",
       });
@@ -585,6 +665,8 @@ router.patch(
     }
   }
 );
+
+
 
 // GET MANAGER'S TEAM MEMBERS
 router.get(
@@ -633,5 +715,7 @@ router.get(
     }
   }
 );
+
+
 
 export default router;
