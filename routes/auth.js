@@ -502,7 +502,7 @@ router.patch(
 
 
 
-// ASSIGN EMPLOYEE TO MANAGER (ADMIN ONLY)
+// ASSIGN EMPLOYEE TO MANAGER (ADMIN ONLY...)
 router.patch(
   "/users/:id/manager",
   authMiddleware,
