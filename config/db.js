@@ -1,23 +1,49 @@
 
 import { MongoClient } from "mongodb";
 
-const client = new MongoClient(process.env.MONGO_URI);
-
+let client;
 let database;
+let connectionPromise;
 
 export async function connectToMongoDB() {
-  try {
-    await client.connect();
-
-    database = client.db("TaskFlow");
-
-    console.log("Successfully connected to MongoDB!");
-
+  if (database) {
     return database;
-  } catch (error) {
-    console.error("MongoDB connection failed:", error);
-    process.exit(1);
   }
+
+  if (connectionPromise) {
+    return connectionPromise;
+  }
+
+  const mongoUri = process.env.MONGO_URI;
+
+  if (!mongoUri) {
+    throw new Error("MONGO_URI is not configured.");
+  }
+
+  client = new MongoClient(mongoUri);
+
+  connectionPromise = client
+    .connect()
+    .then(() => {
+      database = client.db("TaskFlow");
+
+      console.log("Successfully connected to MongoDB!");
+
+      return database;
+    })
+    .catch(async (error) => {
+      console.error("MongoDB connection failed:", error);
+
+      await client.close().catch(() => {});
+
+      client = null;
+      database = null;
+      connectionPromise = null;
+
+      throw error;
+    });
+
+  return connectionPromise;
 }
 
 export function getDB() {

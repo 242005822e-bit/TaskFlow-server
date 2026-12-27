@@ -1,6 +1,8 @@
+
 import express from "express";
 import cors from "cors";
 import "dotenv/config";
+
 import authRoutes from "./routes/auth.js";
 import taskRoutes from "./routes/tasks.js";
 import notificationRoutes from "./routes/notifications.js";
@@ -8,13 +10,24 @@ import notificationRoutes from "./routes/notifications.js";
 import { connectToMongoDB, getDB } from "./config/db.js";
 
 const app = express();
-const port = process.env.PORT || 5000;
 
 app.use(express.json());
 app.use(cors());
 
-app.use("/api/auth", authRoutes);
-app.use("/api/tasks", taskRoutes);
+// Connect to MongoDB before handling any requests.
+app.use(async (req, res, next) => {
+  try {
+    await connectToMongoDB();
+    next();
+  } catch (error) {
+    console.error("Database connection error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Could not connect to the database.",
+    });
+  }
+});
 
 // Basic server endpoint
 app.get("/", (req, res) => {
@@ -44,14 +57,8 @@ app.get("/api/health", async (req, res) => {
   }
 });
 
+app.use("/api/auth", authRoutes);
+app.use("/api/tasks", taskRoutes);
 app.use("/api/notifications", notificationRoutes);
 
-async function startServer() {
-  await connectToMongoDB();
-
-  app.listen(port, () => {
-    console.log(`TaskFlow server listening on port ${port}...`);
-  });
-}
-
-startServer();
+export default app;
